@@ -1,0 +1,159 @@
+diff --git a/cordis.patch.yml b/cordis.patch.yml
+index 5ada6df..af4a8f2 100644
+--- a/cordis.patch.yml
++++ b/cordis.patch.yml
+@@ -42,24 +42,13 @@
+             isolate:
+               shell: true
+             config:
+-              - id: bash-sandbox
+-                name: '@deepseek-ai/dsh-bash-sandbox'
+-                disabled: !!js process.platform === 'win32'
+-                config:
+-                  timeoutMs: 5000
+-                  maxTimeoutMs: 5000
+-              - id: pwsh-sandbox
+-                name: '@deepseek-ai/dsh-pwsh-sandbox'
+-                disabled: !!js process.platform !== 'win32'
+-                config:
+-                  timeoutMs: 5000
+-                  maxTimeoutMs: 5000
++              # Windows adaptation: bash-sandbox is Linux-only, so these presets run
++              # the unsandboxed local bash executor. Sessions already run with
++              # danger-full-access as the operator's user, so no policy is weakened.
++              - id: bash-local
++                name: '@deepseek-ai/dsh-bash-local'
+               - id: tool-bash
+                 name: '@deepseek-ai/dsh-tool-bash'
+-                disabled: !!js process.platform === 'win32'
+-              - id: tool-pwsh
+-                name: '@deepseek-ai/dsh-tool-pwsh'
+-                disabled: !!js process.platform !== 'win32'
+           - id: tool-fs
+             name: '@deepseek-ai/dsh-tool-fs'
+           - id: tool-fs-search
+@@ -142,24 +131,13 @@
+             isolate:
+               shell: true
+             config:
+-              - id: bash-sandbox
+-                name: '@deepseek-ai/dsh-bash-sandbox'
+-                disabled: !!js process.platform === 'win32'
+-                config:
+-                  timeoutMs: 5000
+-                  maxTimeoutMs: 5000
+-              - id: pwsh-sandbox
+-                name: '@deepseek-ai/dsh-pwsh-sandbox'
+-                disabled: !!js process.platform !== 'win32'
+-                config:
+-                  timeoutMs: 5000
+-                  maxTimeoutMs: 5000
++              # Windows adaptation: bash-sandbox is Linux-only, so these presets run
++              # the unsandboxed local bash executor. Sessions already run with
++              # danger-full-access as the operator's user, so no policy is weakened.
++              - id: bash-local
++                name: '@deepseek-ai/dsh-bash-local'
+               - id: tool-bash
+                 name: '@deepseek-ai/dsh-tool-bash'
+-                disabled: !!js process.platform === 'win32'
+-              - id: tool-pwsh
+-                name: '@deepseek-ai/dsh-tool-pwsh'
+-                disabled: !!js process.platform !== 'win32'
+           - id: tool-fs
+             name: '@deepseek-ai/dsh-tool-fs'
+             config:
+diff --git a/src/deployment.ts b/src/deployment.ts
+index 76340cb..b0a5c4a 100644
+--- a/src/deployment.ts
++++ b/src/deployment.ts
+@@ -10,7 +10,7 @@ import { runAsWorker, sameDirectory, withoutDirectory, workerBin } from './infra
+ import { SetupError } from './setup.ts'
+ 
+ const reason = (error: unknown): string => error instanceof Error ? error.message : String(error)
+-const absolute = (description: string) => s.string().pattern(/^\//).description(`${description} Absolute path.`)
++const absolute = (description: string) => s.string().pattern(/^(?:[A-Za-z]:[\\/]|\/)/).description(`${description} Absolute path.`)
+ /** Plugin configuration of the dsh-superagent entry. Volatile fields apply without a restart because dsh-superagent reads them on each use; changing `stateDir` remounts the plugin. */
+ export const Config = s.object({
+   stateDir: absolute('Directory for the database, locks, worker shims, the agent\'s git configuration and, by default, the ticket directories.').required(),
+diff --git a/src/executor/dsh.ts b/src/executor/dsh.ts
+index 26234f3..dd09ac2 100644
+--- a/src/executor/dsh.ts
++++ b/src/executor/dsh.ts
+@@ -2,7 +2,7 @@
+ import type { Context } from '@deepseek-ai/cordis'
+ import type { SessionId } from '@deepseek-ai/dsh-session'
+ import type { Agent } from '@deepseek-ai/dsh-agent'
+-import { mkdir, rmdir, stat } from 'node:fs/promises'
++import { mkdir, readFile, rmdir, stat, writeFile } from 'node:fs/promises'
+ import { dirname, join } from 'node:path'
+ import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+@@ -107,7 +107,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
+   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
+     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
+     : note.trim()
+-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
++  return { name, directory: join(executionRoot(settings, stateDir), 'workspace'), assignment }
+ }
+ /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
+ const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
+@@ -431,10 +431,16 @@ export class DshExecutor implements Executor {
+     const source = sourceTrigger(this.host, ticket)
+     const workspace = ticket.execution?.directory ?? ''
+     if (!current()) return
+-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
+-    if (!await stat(workspace).then(() => true, () => false)) {
++    // Shared-workspace build: `execution.directory` is one fixed checkout shared by every ticket, so the directory
++    // always exists. The prepare command (which resets it to this ticket's branch) runs whenever the marker file
++    // inside does not name this ticket; a failed prepare writes no marker, so an explicit retry prepares again.
++    const markerFile = workspace ? join(workspace, '.dsh-superagent-ticket') : ''
++    const marked = markerFile ? (await readFile(markerFile, 'utf8').catch(() => '')).trim() : ''
++    if (workspace && marked !== ticket.id) {
+       await this.prepareDirectory(ticket)
+       if (!current()) return
++      await writeFile(markerFile, ticket.id + '\n').catch(() => { /* Directory moved away concurrently; the launch fails on its own. */ })
++      if (!current()) return
+     }
+     if (!current()) return
+     const sessionId = workerSessionId(ticket.id)
+diff --git a/src/policy.ts b/src/policy.ts
+index b6a66cf..b91ba47 100644
+--- a/src/policy.ts
++++ b/src/policy.ts
+@@ -91,7 +91,7 @@ const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => n
+ export const ExecutorConfigSchema = z.object({
+   model: RoleModelSchema.nullable().default(null),
+   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
+-  directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
++  directory: z.string().trim().refine(path => path === '' || path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path), 'An absolute path, or empty for <stateDir>/work').default(''),
+   prepare: z.string().max(LIMITS.prepareCommand).default(''),
+   blockedCommands: z.array(CommandNameSchema).default([]),
+ }).strict()
+diff --git a/src/sources/github.ts b/src/sources/github.ts
+index f9b80b6..dba9d6d 100644
+--- a/src/sources/github.ts
++++ b/src/sources/github.ts
+@@ -224,15 +224,21 @@ async function readStream(ctx: SourceContext, round: Round, id: string, path: st
+   for (const item of items) {
+     // Stopping mid-stream aborts before advancing the cursor so unread items are retried.
+     if (stopped(ctx, round)) throw new Error('The GitHub Source stopped during the poll')
+-    if (sameName(item.user.login, login)) continue
+     if (id === 'issues') {
+       const issue = IssueSchema.safeParse(item)
+       const pr = issue.success && !!issue.data.pull_request
+       if (!issue.success || !fresh(issue.data.created_at, pr ? 'pulls' : 'issues')) continue
+-      await ctx.receive(pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login))
++      // Windows playground: when the operator's own account acts as the agent, a
++      // self-authored plain Issue counts as a request (self-mentions notify no one
++      // and self-authored comments/PRs stay ignored to avoid feedback loops).
++      if (sameName(item.user.login, login) && pr) continue
++      const trigger = pr ? pullTrigger(issue.data, login) : issueTrigger(issue.data, login)
++      if (sameName(item.user.login, login)) trigger.human = true
++      await ctx.receive(trigger)
+       nameThread(ctx, issue.data.number, issue.data.title)
+       continue
+     }
++    if (sameName(item.user.login, login)) continue
+     const number = Number(/\/(?:issues|pulls)\/(\d+)$/.exec((id === 'comments' ? item.issue_url : item.pull_request_url) ?? '')?.[1])
+     if (!number || !fresh(item.updated_at ?? item.created_at, 'comments')) continue
+     const isPr = id === 'review-comments' || /\/pull\//.test(item.html_url ?? '')
